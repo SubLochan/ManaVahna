@@ -38,8 +38,14 @@ import com.manavahana.ManaVahanaApplication
 import com.manavahana.data.model.Expense
 import com.manavahana.data.model.FuelLog
 import com.manavahana.data.model.Vehicle
+import com.manavahana.ocr.ImageTextExtractor
+import com.manavahana.ocr.RecordImageParsers
+import com.manavahana.ui.screens.FuelEntryCalculations
+import com.manavahana.ui.screens.RecordScanUiState
+import com.manavahana.ui.screens.ScanImageActionCard
 import com.manavahana.ui.theme.ManaVahanaTheme
 import com.manavahana.widget.FuelWidgetUpdater
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
@@ -153,6 +159,10 @@ fun QuickAddFuelDialogContent(
     var pricePerLiterInput by remember { mutableStateOf("102.50") }
     var odometerInput by remember { mutableStateOf("") }
     var fuelStationName by remember { mutableStateOf("Indian Oil") }
+    var isCustomStation by remember { mutableStateOf(false) }
+    var fuelDate by remember { mutableStateOf(System.currentTimeMillis()) }
+    var scanState by remember { mutableStateOf<RecordScanUiState>(RecordScanUiState.Idle) }
+    val dateFormatter = remember { java.text.SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
 
     // Quick inline vehicle creation if no vehicle exists
     var newVehicleName by remember { mutableStateOf("") }
@@ -211,6 +221,69 @@ fun QuickAddFuelDialogContent(
 
     val presetAmounts = listOf(200.0, 500.0, 1000.0, 1500.0, 2000.0)
     val popularStations = listOf("Indian Oil", "HP", "Bharat Petroleum", "Shell", "Jio-bp", "Nayara")
+
+    fun handleQuickFuelScan(uri: android.net.Uri) {
+        coroutineScope.launch {
+            scanState = RecordScanUiState.Scanning
+            try {
+                val ocr = ImageTextExtractor.extractTextFromUri(context, uri)
+                val parsed = RecordImageParsers.parseFuelReceiptOrMeter(ocr.orderedLines)
+                val count = parsed.detectedFieldCount()
+                if (count == 0) {
+                    scanState = RecordScanUiState.NoTextFound
+                } else {
+                    parsed.pricePerLiter?.let {
+                        pricePerLiterInput = String.format(Locale.US, "%.2f", it)
+                    }
+                    parsed.totalAmount?.let {
+                        totalAmountInput = FuelEntryCalculations.formatDecimal(it)
+                    }
+                    parsed.litersFilled?.let {
+                        litersFilledInput = String.format(Locale.US, "%.2f", it)
+                    }
+                    if (parsed.totalAmount != null && parsed.litersFilled == null) {
+                        FuelEntryCalculations.calculateLitersFromAmount(
+                            totalAmountInput,
+                            pricePerLiterInput,
+                            lastPricePerLiter
+                        )?.let { litersFilledInput = it }
+                    } else if (parsed.totalAmount == null && parsed.litersFilled != null) {
+                        FuelEntryCalculations.calculateAmountFromLiters(
+                            litersFilledInput,
+                            pricePerLiterInput,
+                            lastPricePerLiter
+                        )?.let { totalAmountInput = it }
+                    }
+                    parsed.odometerReading?.let {
+                        odometerInput = FuelEntryCalculations.formatDecimal(it)
+                    }
+                    parsed.fuelStationName?.let { station ->
+                        val matchedChip = popularStations.firstOrNull { it.equals(station, ignoreCase = true) }
+                        if (matchedChip != null) {
+                            isCustomStation = false
+                            fuelStationName = matchedChip
+                        } else {
+                            isCustomStation = true
+                            fuelStationName = station
+                        }
+                    }
+                    parsed.fuelDateMillis?.let {
+                        fuelDate = it
+                    }
+                    val msg = when (langCode) {
+                        "te" -> "$count ఫీల్డ్‌లు పూరించబడ్డాయి — సేవ్ చేసే ముందు సరిచూసుకోండి"
+                        "hi" -> "$count फ़ील्ड भरे गए — सेव करने से पहले जांचें"
+                        else -> "$count field(s) pre-filled — review before saving"
+                    }
+                    scanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                scanState = RecordScanUiState.Error(e.localizedMessage ?: "Failed to scan image.")
+            }
+        }
+    }
 
     Card(
         modifier = Modifier
@@ -416,6 +489,24 @@ fun QuickAddFuelDialogContent(
                     }
                 }
 
+                // Offline OCR Scanner on Quick-Add Widget Dialog
+                ScanImageActionCard(
+                    title = when (langCode) {
+                        "te" -> "మీటర్ / రసీదు స్కాన్ చేయండి"
+                        "hi" -> "मीटर / रसीद स्कैन करें"
+                        else -> "Scan Pump Meter / Receipt"
+                    },
+                    subtitle = when (langCode) {
+                        "te" -> "పంప్ మీటర్ లేదా పెట్రోల్ బిల్ ఫోటోతో వివరాలు నింపండి"
+                        "hi" -> "पंप मीटर या बिल फ़ोटो से विवरण भरें"
+                        else -> "Snap meter or bill to pre-fill offline"
+                    },
+                    scanState = scanState,
+                    accentColor = Color(0xFFFFA000),
+                    onImageUriReady = { handleQuickFuelScan(it) },
+                    onClearStatus = { scanState = RecordScanUiState.Idle }
+                )
+
                 // Amount Section with Auto Focus and Quick Presets
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
@@ -574,10 +665,13 @@ fun QuickAddFuelDialogContent(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(popularStations) { station ->
-                            val isSelected = fuelStationName == station
+                            val isSelected = !isCustomStation && fuelStationName == station
                             FilterChip(
                                 selected = isSelected,
-                                onClick = { fuelStationName = station },
+                                onClick = {
+                                    isCustomStation = false
+                                    fuelStationName = station
+                                },
                                 label = { Text(station, fontSize = 11.5.sp) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = Color(0xFFFFA000).copy(alpha = 0.2f),
@@ -585,8 +679,67 @@ fun QuickAddFuelDialogContent(
                                 )
                             )
                         }
+                        item {
+                            FilterChip(
+                                selected = isCustomStation,
+                                onClick = {
+                                    isCustomStation = true
+                                    if (fuelStationName in popularStations) {
+                                        fuelStationName = ""
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        when (langCode) {
+                                            "te" -> "ఇతర"
+                                            "hi" -> "अन्य"
+                                            else -> "Other"
+                                        },
+                                        fontSize = 11.5.sp
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Color(0xFFFFA000).copy(alpha = 0.2f),
+                                    selectedLabelColor = Color(0xFFFFA000)
+                                )
+                            )
+                        }
+                    }
+
+                    if (isCustomStation) {
+                        OutlinedTextField(
+                            value = fuelStationName,
+                            onValueChange = { fuelStationName = it },
+                            label = {
+                                Text(
+                                    when (langCode) {
+                                        "te" -> "కేంద్రం పేరు"
+                                        "hi" -> "स्टेशन का नाम"
+                                        else -> "Custom Station Name"
+                                    }
+                                )
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp)
+                                .testTag("quick_custom_station_input")
+                        )
                     }
                 }
+
+                com.manavahana.ui.screens.DatePickerField(
+                    label = when (langCode) {
+                        "te" -> "తేదీ"
+                        "hi" -> "तारीख"
+                        else -> "Date"
+                    },
+                    timestamp = fuelDate,
+                    onDateSelected = { fuelDate = it },
+                    context = context,
+                    sdf = dateFormatter
+                )
 
                 // Action Buttons: Save Fuel Expense + Cancel
                 Column(
@@ -629,12 +782,12 @@ fun QuickAddFuelDialogContent(
 
                                 val fuelLog = FuelLog(
                                     vehicleId = vId,
-                                    fuelDate = System.currentTimeMillis(),
+                                    fuelDate = fuelDate,
                                     litersFilled = liters,
                                     pricePerLiter = price,
                                     totalAmount = total,
                                     odometerReading = odo,
-                                    fuelStationName = fuelStationName.ifBlank { "Local Pump" }
+                                    fuelStationName = fuelStationName.trim().ifBlank { "Local Pump" }
                                 )
                                 repository.insertFuelLog(fuelLog)
                                 repository.insertExpense(

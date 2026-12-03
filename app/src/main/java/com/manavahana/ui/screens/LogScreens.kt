@@ -27,7 +27,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.manavahana.data.model.*
+import com.manavahana.ocr.ImageTextExtractor
+import com.manavahana.ocr.RecordImageParsers
 import com.manavahana.ui.ManaVahanaViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.ui.draw.clip
@@ -62,6 +65,10 @@ fun ServiceLogsScreen(
     var cost by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
     var nextServiceDate by remember { mutableStateOf(0L) }
+    var billPhoto by remember { mutableStateOf<String?>(null) }
+
+    val coroutineScope = rememberCoroutineScope()
+    var serviceScanState by remember { mutableStateOf<RecordScanUiState>(RecordScanUiState.Idle) }
 
     val sdf = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault())
 
@@ -75,6 +82,42 @@ fun ServiceLogsScreen(
         cost = ""
         notes = ""
         nextServiceDate = 0L
+        billPhoto = null
+        serviceScanState = RecordScanUiState.Idle
+    }
+
+    fun handleServiceBillScan(uri: Uri) {
+        coroutineScope.launch {
+            serviceScanState = RecordScanUiState.Scanning
+            try {
+                val ocr = ImageTextExtractor.extractTextFromUri(context, uri)
+                val parsed = RecordImageParsers.parseServiceBill(ocr.orderedLines)
+                val savedBillPath = copyUriToInternalStorage(context, uri, "service_bill") ?: uri.toString()
+                billPhoto = savedBillPath
+                val count = parsed.detectedFieldCount()
+                if (count == 0) {
+                    serviceScanState = RecordScanUiState.NoTextFound
+                } else {
+                    parsed.serviceCenter?.let { serviceCenter = it }
+                    parsed.cost?.let { cost = FuelEntryCalculations.formatDecimal(it) }
+                    parsed.odometerReading?.let { odometerReading = FuelEntryCalculations.formatDecimal(it) }
+                    parsed.serviceType?.let { serviceType = it }
+                    parsed.serviceDateMillis?.let { serviceDate = it }
+                    parsed.nextServiceDateMillis?.let { nextServiceDate = it }
+                    parsed.notes?.let { notes = it }
+                    val msg = when (langCode) {
+                        "te" -> "$count ఫీల్డ్‌లు పూరించబడ్డాయి & బిల్ ఫోటో జతచేయబడింది"
+                        "hi" -> "$count फ़ील्ड भरे गए और बिल फ़ोटो जोड़ी गई"
+                        else -> "$count field(s) pre-filled & bill photo attached — review before saving"
+                    }
+                    serviceScanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                serviceScanState = RecordScanUiState.Error(e.localizedMessage ?: "Failed to scan bill.")
+            }
+        }
     }
 
     // Auto-populate active vehicle
@@ -184,6 +227,8 @@ fun ServiceLogsScreen(
                                                     cost = log.cost.toString()
                                                     notes = log.notes
                                                     nextServiceDate = log.nextServiceDate
+                                                    billPhoto = log.billPhoto
+                                                    serviceScanState = RecordScanUiState.Idle
                                                     showAddDialog = true
                                                 }
                                             ) {
@@ -212,6 +257,61 @@ fun ServiceLogsScreen(
             title = { Text(if (editingLog != null) "Edit Service Detail" else "Log Service Detail") },
             text = {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item {
+                        ScanImageActionCard(
+                            title = when (langCode) {
+                                "te" -> "సర్వీస్ బిల్ స్కాన్ చేయండి"
+                                "hi" -> "सर्विस बिल स्कैन करें"
+                                else -> "Scan Service Bill / Invoice"
+                            },
+                            subtitle = when (langCode) {
+                                "te" -> "సెంటర్, మొత్తం ఖర్చు, ఓడోమీటర్ & బిల్ ఫోటోను పూరించండి"
+                                "hi" -> "सर्विस सेंटर, कुल खर्च, ओडोमीटर और बिल फ़ोटो भरें"
+                                else -> "Pre-fill center, cost, odometer, date & attach bill photo"
+                            },
+                            scanState = serviceScanState,
+                            accentColor = MaterialTheme.colorScheme.primary,
+                            onImageUriReady = { handleServiceBillScan(it) },
+                            onClearStatus = { serviceScanState = RecordScanUiState.Idle }
+                        )
+                    }
+
+                    if (!billPhoto.isNullOrBlank()) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Default.ReceiptLong, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                        Text(
+                                            text = when (langCode) {
+                                                "te" -> "సర్వీస్ బిల్ ఫోటో జతచేయబడింది"
+                                                "hi" -> "सर्विस बिल फ़ोटो संलग्न है"
+                                                else -> "Service bill photo attached"
+                                            },
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                    IconButton(onClick = { billPhoto = null }, modifier = Modifier.size(28.dp)) {
+                                        Icon(Icons.Default.Close, contentDescription = "Remove bill photo", modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     item {
                         var expandedVeh by remember { mutableStateOf(false) }
                         Box {
@@ -315,7 +415,8 @@ fun ServiceLogsScreen(
                                 serviceCenter = serviceCenter,
                                 cost = cost.trim().toDoubleOrNull() ?: 0.0,
                                 notes = notes,
-                                nextServiceDate = nextServiceDate
+                                nextServiceDate = nextServiceDate,
+                                billPhoto = billPhoto
                             )
                             if (editingLog != null) {
                                 viewModel.updateServiceLog(newLog)
@@ -642,6 +743,9 @@ fun ExpensesScreen(
     var notes by remember { mutableStateOf("") }
     var expenseDate by remember { mutableStateOf(System.currentTimeMillis()) }
 
+    val coroutineScope = rememberCoroutineScope()
+    var expenseScanState by remember { mutableStateOf<RecordScanUiState>(RecordScanUiState.Idle) }
+
     val sdf = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
 
     fun resetFields() {
@@ -651,6 +755,36 @@ fun ExpensesScreen(
         amount = ""
         notes = ""
         expenseDate = System.currentTimeMillis()
+        expenseScanState = RecordScanUiState.Idle
+    }
+
+    fun handleExpenseReceiptScan(uri: Uri) {
+        coroutineScope.launch {
+            expenseScanState = RecordScanUiState.Scanning
+            try {
+                val ocr = ImageTextExtractor.extractTextFromUri(context, uri)
+                val parsed = RecordImageParsers.parseExpenseReceipt(ocr.orderedLines)
+                val count = parsed.detectedFieldCount()
+                if (count == 0) {
+                    expenseScanState = RecordScanUiState.NoTextFound
+                } else {
+                    parsed.amount?.let { amount = FuelEntryCalculations.formatDecimal(it) }
+                    parsed.category?.let { if (it in categories) category = it }
+                    parsed.expenseDateMillis?.let { expenseDate = it }
+                    parsed.notes?.let { notes = it }
+                    val msg = when (langCode) {
+                        "te" -> "$count ఫీల్డ్‌లు పూరించబడ్డాయి — సేవ్ చేసే ముందు సరిచూసుకోండి"
+                        "hi" -> "$count फ़ील्ड भरे गए — सेव करने से पहले जांचें"
+                        else -> "$count field(s) pre-filled from receipt — review before saving"
+                    }
+                    expenseScanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                expenseScanState = RecordScanUiState.Error(e.localizedMessage ?: "Failed to scan receipt.")
+            }
+        }
     }
 
     LaunchedEffect(selectedVehicle, showAddDialog) {
@@ -782,6 +916,25 @@ fun ExpensesScreen(
             title = { Text(if (editingExpense != null) "Edit Expense Record" else "Add Expense Record") },
             text = {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item {
+                        ScanImageActionCard(
+                            title = when (langCode) {
+                                "te" -> "ఖర్చు రసీదు స్కాన్ చేయండి"
+                                "hi" -> "खर्च रसीद स्कैन करें"
+                                else -> "Scan Expense Receipt"
+                            },
+                            subtitle = when (langCode) {
+                                "te" -> "టోల్, పార్కింగ్, వాషింగ్ లేదా షాప్ బిల్ నుండి మొత్తం & తేదీ నింపండి"
+                                "hi" -> "टोल, पार्किंग, वॉश या दुकान बिल से राशि और तारीख भरें"
+                                else -> "Pre-fill amount, category, date & notes offline"
+                            },
+                            scanState = expenseScanState,
+                            accentColor = MaterialTheme.colorScheme.primary,
+                            onImageUriReady = { handleExpenseReceiptScan(it) },
+                            onClearStatus = { expenseScanState = RecordScanUiState.Idle }
+                        )
+                    }
+
                     item {
                         var expandedVeh by remember { mutableStateOf(false) }
                         Box {
@@ -924,250 +1077,12 @@ fun DocumentVaultScreen(
     val selectedVehicle by viewModel.selectedVehicle.collectAsState()
     val pendingReminders by viewModel.pendingReminders.collectAsState()
 
-    fun getResolutionFile(context: android.content.Context, pathString: String?): java.io.File? {
-        if (pathString.isNullOrBlank()) return null
-        val cleanPath = if (pathString.startsWith("file://")) pathString.substring(7) else pathString
-        val fileOfCleanPath = java.io.File(cleanPath)
-        if (fileOfCleanPath.exists()) {
-            return fileOfCleanPath
-        }
-        val fileName = cleanPath.substringAfterLast('/')
-        val fallbackFile = java.io.File(context.filesDir, fileName)
-        if (fallbackFile.exists()) {
-            return fallbackFile
-        }
-        return null
-    }
-
-    fun getShareableUri(context: android.content.Context, pathString: String?): android.net.Uri? {
-        if (pathString.isNullOrBlank()) return null
-        return try {
-            val resolvedFile = getResolutionFile(context, pathString)
-            if (resolvedFile != null) {
-                FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.provider",
-                    resolvedFile
-                )
-            } else {
-                val uri = android.net.Uri.parse(pathString)
-                if (uri.scheme == "content") {
-                    uri
-                } else if (uri.scheme == "file") {
-                    val file = java.io.File(uri.path ?: "")
-                    FileProvider.getUriForFile(
-                        context,
-                        "${context.packageName}.provider",
-                        file
-                    )
-                } else {
-                    val file = java.io.File(pathString)
-                    if (file.exists()) {
-                        FileProvider.getUriForFile(
-                            context,
-                            "${context.packageName}.provider",
-                            file
-                        )
-                    } else {
-                        uri
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            null
-        }
-    }
-
-    fun getMimeType(pathString: String?): String {
-        if (pathString.isNullOrBlank()) return "*/*"
-        val lowercase = pathString.lowercase(java.util.Locale.getDefault())
-        return when {
-            lowercase.endsWith(".pdf") -> "application/pdf"
-            lowercase.endsWith(".png") -> "image/png"
-            lowercase.endsWith(".jpg") || lowercase.endsWith(".jpeg") -> "image/jpeg"
-            lowercase.endsWith(".webp") -> "image/webp"
-            else -> "*/*"
-        }
-    }
-
+    val coroutineScope = rememberCoroutineScope()
     var showAddDialog by remember { mutableStateOf(false) }
     var editingDoc by remember { mutableStateOf<Document?>(null) }
     var previewingDoc by remember { mutableStateOf<Document?>(null) }
     var renewingDoc by remember { mutableStateOf<Document?>(null) }
     var itemToDelete by remember { mutableStateOf<Document?>(null) }
-
-    if (previewingDoc != null) {
-        val doc = previewingDoc!!
-        val path = doc.documentPath ?: ""
-        val isImage = path.endsWith(".png", ignoreCase = true) ||
-                path.endsWith(".jpg", ignoreCase = true) ||
-                path.endsWith(".jpeg", ignoreCase = true) ||
-                path.endsWith(".webp", ignoreCase = true)
-
-        AlertDialog(
-            onDismissRequest = { previewingDoc = null },
-            title = {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = doc.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = { previewingDoc = null }) {
-                        Icon(Icons.Default.Close, contentDescription = "Close preview")
-                    }
-                }
-            },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .wrapContentHeight(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    if (isImage) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 300.dp)
-                                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
-                                .padding(4.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            AsyncImage(
-                                model = getResolutionFile(context, path) ?: path,
-                                contentDescription = doc.title,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 290.dp)
-                                    .clip(RoundedCornerShape(6.dp)),
-                                contentScale = androidx.compose.ui.layout.ContentScale.Fit
-                            )
-                        }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(180.dp)
-                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f), RoundedCornerShape(12.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(
-                                    imageVector = Icons.Default.Description,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(56.dp)
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text(
-                                    text = doc.docType,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = "Secure Document Format",
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    Text(
-                        text = "ఈ డాక్యుమెంట్ స్థానిక డేటాబేస్ వాల్ట్ లో సురక్షితంగా రక్షించబడింది.\n(This document is stored securely in your private local vault.)",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        lineHeight = 15.sp
-                    )
-                }
-            },
-            confirmButton = {
-                Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            val target = previewingDoc
-                            previewingDoc = null
-                            renewingDoc = target
-                        },
-                        modifier = Modifier.fillMaxWidth().testTag("btn_preview_renew_paper")
-                    ) {
-                        Icon(Icons.Default.Autorenew, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (langCode == "te") "పత్రం పునరుద్ధరణ / మార్పు (Renew & Replace Paper)" else "Renew & Replace Paper", fontSize = 12.sp)
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                try {
-                                    val contentUri = getShareableUri(context, path)
-                                    if (contentUri != null) {
-                                        val mime = getMimeType(path)
-                                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(contentUri, mime)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                        context.startActivity(Intent.createChooser(intent, "డాక్యుమెంట్ ఓపెన్ చేయండి (Open with)"))
-                                    } else {
-                                        android.widget.Toast.makeText(context, "Error resolving path link.", android.widget.Toast.LENGTH_SHORT).show()
-                                    }
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
-                                    android.widget.Toast.makeText(context, "No app available to open this format.", android.widget.Toast.LENGTH_LONG).show()
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Open", fontSize = 12.sp)
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                try {
-                                    val contentUri = getShareableUri(context, path)
-                                    if (contentUri != null) {
-                                        val mime = getMimeType(path)
-                                        val intent = Intent(Intent.ACTION_SEND).apply {
-                                            type = mime
-                                            putExtra(Intent.EXTRA_STREAM, contentUri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(Intent.createChooser(intent, "మిత్రులతో పంచుకోండి (Share Document)"))
-                                    } else {
-                                        android.widget.Toast.makeText(context, "Error resolving share link.", android.widget.Toast.LENGTH_SHORT).show()
-                                    }
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
-                                    android.widget.Toast.makeText(context, "Failed to initiate share.", android.widget.Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Share", fontSize = 12.sp)
-                        }
-                    }
-                }
-            }
-        )
-    }
 
     // Form attributes
     var vehicleId by remember { mutableStateOf(0) }
@@ -1176,20 +1091,76 @@ fun DocumentVaultScreen(
     var title by remember { mutableStateOf("") }
     var expiryDate by remember { mutableStateOf(0L) }
     var documentPath by remember { mutableStateOf<String?>(null) }
+    var docScanState by remember { mutableStateOf<RecordScanUiState>(RecordScanUiState.Idle) }
+
+    fun handleVaultDocumentScan(uri: Uri) {
+        val localPath = copyUriToInternalStorage(context, uri, "doc")
+        documentPath = localPath ?: uri.toString()
+        coroutineScope.launch {
+            docScanState = RecordScanUiState.Scanning
+            try {
+                val ocr = ImageTextExtractor.extractTextFromDocumentUri(context, uri)
+                val parsed = RecordImageParsers.parseDocumentInfo(ocr.orderedLines, hintDocType = docType)
+                parsed.docType?.let { detected ->
+                    if (detected in docTypes) docType = detected
+                }
+                if (title.isBlank()) {
+                    title = parsed.title ?: "$docType Document"
+                }
+                parsed.expiryDateMillis?.let { expiryDate = it }
+                val count = parsed.detectedFieldCount()
+                if (count == 0) {
+                    docScanState = RecordScanUiState.NoTextFound
+                } else {
+                    val msg = if (parsed.expiryDateMillis != null) {
+                        when (langCode) {
+                            "te" -> "గడువు తేదీ & పత్రం వివరాలు పూరించబడ్డాయి"
+                            "hi" -> "समाप्ति तिथि और विवरण भरे गए"
+                            else -> "Expiry date & details pre-filled — review before saving"
+                        }
+                    } else {
+                        when (langCode) {
+                            "te" -> "$count వివరాలు కనుగొనబడ్డాయి — గడువు తేదీ సరిచూసుకోండి"
+                            "hi" -> "$count विवरण मिले — समाप्ति तिथि जांचें"
+                            else -> "$count detail(s) detected — review expiry date"
+                        }
+                    }
+                    docScanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                docScanState = RecordScanUiState.Error(e.localizedMessage ?: "Failed to scan document.")
+            }
+        }
+    }
+
+    if (previewingDoc != null) {
+        val doc = previewingDoc!!
+        val vehicleName = vehicles.find { it.id == doc.vehicleId }?.vehicleName
+        DocumentViewerDialog(
+            document = doc,
+            vehicleName = vehicleName,
+            onDismiss = { previewingDoc = null },
+            onEditAttach = {
+                editingDoc = doc
+                vehicleId = doc.vehicleId
+                docType = doc.docType
+                title = doc.title
+                expiryDate = doc.expiryDate ?: 0L
+                documentPath = if (DocumentFileUtils.isRealDocumentPath(doc.documentPath)) doc.documentPath else null
+                docScanState = RecordScanUiState.Idle
+                showAddDialog = true
+            },
+            onRenew = { renewingDoc = doc }
+        )
+    }
 
     val fileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
-            val localPath = copyUriToInternalStorage(context, uri, "doc")
-            if (localPath != null) {
-                documentPath = localPath
-            } else {
-                documentPath = uri.toString()
-            }
-            if (title.isBlank()) {
-                title = "$docType Document"
-            }
+            handleVaultDocumentScan(uri)
         }
     }
 
@@ -1197,11 +1168,7 @@ fun DocumentVaultScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
-            val localPath = copyUriToInternalStorage(context, uri, "doc_photo")
-            documentPath = localPath ?: uri.toString()
-            if (title.isBlank()) {
-                title = "$docType Document"
-            }
+            handleVaultDocumentScan(uri)
         }
     }
 
@@ -1214,6 +1181,7 @@ fun DocumentVaultScreen(
         title = ""
         expiryDate = 0L
         documentPath = null
+        docScanState = RecordScanUiState.Idle
     }
 
     LaunchedEffect(selectedVehicle, showAddDialog) {
@@ -1407,10 +1375,14 @@ fun DocumentVaultScreen(
                             val docDaysLeft = if (doc.expiryDate != null && doc.expiryDate > 0) ((doc.expiryDate - currentTime) / (24 * 60 * 60 * 1000L)).toInt() else null
                             val isDocExpiringSoon = docDaysLeft != null && docDaysLeft in 0..30
 
+                            val hasAttachedFile = DocumentFileUtils.isRealDocumentPath(doc.documentPath)
+
                             Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 6.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { previewingDoc = doc }
                                     .testTag("doc_card_${doc.id}"),
                                 shape = RoundedCornerShape(14.dp),
                                 colors = CardDefaults.cardColors(
@@ -1478,17 +1450,16 @@ fun DocumentVaultScreen(
                                         }
 
                                         Row(verticalAlignment = Alignment.CenterVertically) {
-                                            if (!doc.documentPath.isNullOrBlank()) {
-                                                IconButton(
-                                                    onClick = { previewingDoc = doc }
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Visibility,
-                                                        contentDescription = "View Doc Status",
-                                                        modifier = Modifier.size(18.dp),
-                                                        tint = MaterialTheme.colorScheme.primary
-                                                    )
-                                                }
+                                            IconButton(
+                                                onClick = { previewingDoc = doc },
+                                                modifier = Modifier.testTag("btn_view_icon_${doc.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Visibility,
+                                                    contentDescription = "View Doc",
+                                                    modifier = Modifier.size(18.dp),
+                                                    tint = if (hasAttachedFile) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
                                             }
                                             IconButton(
                                                 onClick = {
@@ -1497,30 +1468,66 @@ fun DocumentVaultScreen(
                                                     docType = doc.docType
                                                     title = doc.title
                                                     expiryDate = doc.expiryDate ?: 0L
-                                                    documentPath = doc.documentPath
+                                                    documentPath = if (hasAttachedFile) doc.documentPath else null
+                                                    docScanState = RecordScanUiState.Idle
                                                     showAddDialog = true
                                                 }
                                             ) {
                                                 Icon(Icons.Default.Edit, contentDescription = "Edit Doc", modifier = Modifier.size(18.dp))
                                             }
                                             IconButton(onClick = { itemToDelete = doc }) {
-                                                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+                                                Icon(Icons.Default.Delete, contentDescription = "Delete Doc", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
                                             }
                                         }
                                     }
 
-                                    // Dedicated Renew & Replace Paper action row
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = if (!hasAttachedFile) {
+                                            when (langCode) {
+                                                "te" -> "ఫైల్ / ఫోటో జతచేయబడలేదు"
+                                                "hi" -> "कोई फ़ाइल संलग्न नहीं"
+                                                else -> "No paper attached"
+                                            }
+                                        } else {
+                                            when (langCode) {
+                                                "te" -> "📄 డాక్యుమెంట్ జతచేయబడింది"
+                                                "hi" -> "📄 दस्तावेज़ संलग्न है"
+                                                else -> "📄 Paper attached"
+                                            }
+                                        },
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+
+                                    // Action Row: View Doc + Renew / Replace Paper
                                     Spacer(modifier = Modifier.height(8.dp))
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = if (doc.documentPath.isNullOrBlank()) "No paper attached" else "📄 Paper attached",
-                                            fontSize = 11.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
+                                        FilledTonalButton(
+                                            onClick = { previewingDoc = doc },
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("btn_view_doc_${doc.id}")
+                                        ) {
+                                            Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = when (langCode) {
+                                                    "te" -> "పత్రం చూడండి"
+                                                    "hi" -> "दस्तावेज़ देखें"
+                                                    else -> "View Doc"
+                                                },
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
 
                                         Button(
                                             onClick = { renewingDoc = doc },
@@ -1532,20 +1539,29 @@ fun DocumentVaultScreen(
                                                 ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                                             },
                                             shape = RoundedCornerShape(8.dp),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                             modifier = Modifier
-                                                .height(34.dp)
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
                                                 .testTag("btn_renew_doc_${doc.id}")
                                         ) {
                                             Icon(Icons.Default.Autorenew, contentDescription = null, modifier = Modifier.size(15.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
                                             Text(
                                                 text = if (isDocExpired) {
-                                                    if (langCode == "te") "ఇప్పుడే పునరుద్ధరించండి" else "Renew Now"
+                                                    when (langCode) {
+                                                        "te" -> "పునరుద్ధరించండి"
+                                                        "hi" -> "नवीनीकरण"
+                                                        else -> "Renew Now"
+                                                    }
                                                 } else {
-                                                    if (langCode == "te") "పునరుద్ధరణ / మార్పు" else "Renew / Replace Paper"
+                                                    when (langCode) {
+                                                        "te" -> "పునరుద్ధరణ"
+                                                        "hi" -> "नवीनीकरण"
+                                                        else -> "Renew"
+                                                    }
                                                 },
-                                                fontSize = 11.sp,
+                                                fontSize = 11.5.sp,
                                                 fontWeight = FontWeight.Bold
                                             )
                                         }
@@ -1568,6 +1584,25 @@ fun DocumentVaultScreen(
             title = { Text(if (editingDoc != null) "Edit Document Securely" else "Store Document Securely") },
             text = {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item {
+                        ScanImageActionCard(
+                            title = when (langCode) {
+                                "te" -> "PUC / ఇన్సూరెన్స్ / RC స్కాన్ చేయండి"
+                                "hi" -> "PUC / बीमा / RC स्कैन करें"
+                                else -> "Scan PUC / Insurance / RC"
+                            },
+                            subtitle = when (langCode) {
+                                "te" -> "ఫోటో నుండి గడువు తేదీ, రకం & శీర్షికను ఆటోమేటిక్‌గా నింపండి"
+                                "hi" -> "फ़ोटो से समाप्ति तिथि, प्रकार और शीर्षक ऑटो-भरें"
+                                else -> "Auto-fill expiry date & type from photo offline"
+                            },
+                            scanState = docScanState,
+                            accentColor = MaterialTheme.colorScheme.primary,
+                            onImageUriReady = { handleVaultDocumentScan(it) },
+                            onClearStatus = { docScanState = RecordScanUiState.Idle }
+                        )
+                    }
+
                     item {
                         var expandedVeh by remember { mutableStateOf(false) }
                         Box {
@@ -1740,7 +1775,7 @@ fun DocumentVaultScreen(
                                 docType = docType,
                                 title = title,
                                 expiryDate = if (expiryDate > 0) expiryDate else null,
-                                documentPath = documentPath ?: "content://media/external_mock_path.pdf",
+                                documentPath = documentPath?.takeIf { DocumentFileUtils.isRealDocumentPath(it) },
                                 isEncrypted = true
                             )
                             if (editingDoc != null) {

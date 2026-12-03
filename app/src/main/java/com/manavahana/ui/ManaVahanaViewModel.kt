@@ -119,6 +119,7 @@ class ManaVahanaViewModel(
     fun selectLanguage(langCode: String) {
         viewModelScope.launch {
             preferencesRepository.saveSelectedLanguage(langCode)
+            com.manavahana.worker.DocumentNotificationScheduler.refreshNotifications(appContextOrNull())
         }
     }
 

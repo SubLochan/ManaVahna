@@ -29,6 +29,11 @@ class ReminderWorker(
         val effectiveExpiryByVehicleAndCat: Map<Pair<Int, String>, Long>
     )
 
+    data class NotificationContent(
+        val title: String,
+        val message: String
+    )
+
     companion object {
         const val DAY_MS = 24 * 60 * 60 * 1000L
         const val NOTIFY_THRESHOLD_MS = 7 * DAY_MS
@@ -137,11 +142,339 @@ class ReminderWorker(
                     reminder.description.contains("Renew", ignoreCase = true)
             return looksLikeAutoExpiryReminder && reminder.reminderDate < effectiveExpiry - (3 * DAY_MS)
         }
+
+        fun resolveLanguageCode(rawLang: String?): String = when (rawLang) {
+            "te" -> "te"
+            "hi" -> "hi"
+            else -> "en"
+        }
+
+        fun formatNotificationDate(timestampMillis: Long): String {
+            val sdf = SimpleDateFormat("dd MMM yyyy", Locale.ENGLISH)
+            return sdf.format(Date(timestampMillis))
+        }
+
+        fun localizeReminderTitle(title: String, langCode: String?): String {
+            val code = resolveLanguageCode(langCode)
+            val trimmed = title.trim()
+            return when (code) {
+                "te" -> when {
+                    trimmed == "Next Service Due" -> "తదుపరి సర్వీస్ గడువు"
+                    trimmed.endsWith(" - Insurance Renewal", ignoreCase = true) ->
+                        "${trimmed.substringBeforeLast(" - Insurance Renewal")} - ఇన్సూరెన్స్ రెన్యువల్"
+                    trimmed.endsWith(" - PUC Renewal", ignoreCase = true) ->
+                        "${trimmed.substringBeforeLast(" - PUC Renewal")} - పొల్యూషన్ (PUC) రెన్యువల్"
+                    trimmed.endsWith(" Expiry", ignoreCase = true) ->
+                        "${trimmed.substringBeforeLast(" Expiry")} గడువు"
+                    else -> com.manavahana.ui.Localizer.translate(trimmed, "te")
+                }
+                "hi" -> when {
+                    trimmed == "Next Service Due" -> "अगली सर्विस देय"
+                    trimmed.endsWith(" - Insurance Renewal", ignoreCase = true) ->
+                        "${trimmed.substringBeforeLast(" - Insurance Renewal")} - बीमा नवीनीकरण"
+                    trimmed.endsWith(" - PUC Renewal", ignoreCase = true) ->
+                        "${trimmed.substringBeforeLast(" - PUC Renewal")} - प्रदूषण (PUC) नवीनीकरण"
+                    trimmed.endsWith(" Expiry", ignoreCase = true) ->
+                        "${trimmed.substringBeforeLast(" Expiry")} समाप्ति"
+                    else -> com.manavahana.ui.Localizer.translate(trimmed, "hi")
+                }
+                else -> com.manavahana.ui.Localizer.translate(trimmed, "en")
+            }
+        }
+
+        fun localizeReminderDescription(description: String, langCode: String?): String {
+            val code = resolveLanguageCode(langCode)
+            val trimmed = description.trim()
+            if (trimmed.isEmpty()) return ""
+            return when (code) {
+                "te" -> when {
+                    trimmed == "Upcoming scheduled service. Logged from previous service notes." ->
+                        "రాబోయే షెడ్యూల్డ్ సర్వీస్. మునుపటి సర్వీస్ నోట్స్ నుండి నమోదు చేయబడింది."
+                    trimmed == "Insurance is expiring. Renew with insurance provider." ->
+                        "ఇన్సూరెన్స్ గడువు ముగియనుంది. మీ ఇన్సూరెన్స్ ప్రొవైడర్‌తో రెన్యువల్ చేయండి."
+                    trimmed == "Pollution Certificate is expiring. Visit nearest emission center." ->
+                        "పొల్యూషన్ సర్టిఫికేట్ గడువు ముగియనుంది. సమీపంలోని ఎమిషన్ సెంటర్‌ను సందర్శించండి."
+                    trimmed.startsWith("Document ") && trimmed.endsWith(" is expiring. Renew in time.") -> {
+                        val docTitle = trimmed.removePrefix("Document ").removeSuffix(" is expiring. Renew in time.")
+                        "డాక్యుమెంట్ $docTitle గడువు ముగియనుంది. సమయానికి రెన్యువల్ చేయండి."
+                    }
+                    else -> com.manavahana.ui.Localizer.translate(trimmed, "te")
+                }
+                "hi" -> when {
+                    trimmed == "Upcoming scheduled service. Logged from previous service notes." ->
+                        "आगामी निर्धारित सर्विस। पिछली सर्विस नोट्स से दर्ज किया गया।"
+                    trimmed == "Insurance is expiring. Renew with insurance provider." ->
+                        "बीमा समाप्त होने वाला है। अपने बीमा प्रदाता से नवीनीकरण करें।"
+                    trimmed == "Pollution Certificate is expiring. Visit nearest emission center." ->
+                        "प्रदूषण प्रमाणपत्र समाप्त होने वाला है। नजदीकी जांच केंद्र पर जाएं।"
+                    trimmed.startsWith("Document ") && trimmed.endsWith(" is expiring. Renew in time.") -> {
+                        val docTitle = trimmed.removePrefix("Document ").removeSuffix(" is expiring. Renew in time.")
+                        "दस्तावेज़ $docTitle समाप्त होने वाला है। समय पर नवीनीकरण करें।"
+                    }
+                    else -> com.manavahana.ui.Localizer.translate(trimmed, "hi")
+                }
+                else -> com.manavahana.ui.Localizer.translate(trimmed, "en")
+            }
+        }
+
+        fun buildDirectedDocumentAlertContent(
+            docType: String,
+            docTitle: String,
+            expiryDate: Long,
+            alertType: String,
+            langCode: String?
+        ): NotificationContent {
+            val code = resolveLanguageCode(langCode)
+            val formattedDate = formatNotificationDate(expiryDate)
+            val localizedType = com.manavahana.ui.Localizer.getLocalizedText(docType, code)
+            return when (code) {
+                "te" -> when (alertType) {
+                    "7_days_before" -> NotificationContent(
+                        title = "$localizedType: $docTitle (7 రోజుల్లో గడువు ముగుస్తుంది)",
+                        message = "మీ సేవ్ చేసిన డాక్యుమెంట్ గడువు 7 రోజుల్లో ($formattedDate) ముగుస్తుంది. దయచేసి అప్‌డేట్ చూసుకోండి!"
+                    )
+                    "1_day_before" -> NotificationContent(
+                        title = "$localizedType: $docTitle (రేపటితో ముగియనుంది)",
+                        message = "మీ సేవ్ చేసిన డాక్యుమెంట్ గడువు రేపటితో ($formattedDate) ముగుస్తుంది. దయచేసి సిద్ధం చేసుకోండి!"
+                    )
+                    else -> NotificationContent(
+                        title = "$localizedType: $docTitle (కాలపరిమితి ముగిసింది)",
+                        message = "మీ సేవ్ చేసిన డాక్యుమెంట్ గడువు ($formattedDate) నాటికి ముగిసింది. దయచేసి వెంటనే అప్‌డేట్ చేయండి!"
+                    )
+                }
+                "hi" -> when (alertType) {
+                    "7_days_before" -> NotificationContent(
+                        title = "$localizedType: $docTitle (7 दिनों में समाप्ति)",
+                        message = "आपका सहेजा हुआ दस्तावेज़ 7 दिनों में ($formattedDate) समाप्त हो जाएगा। कृपया अपडेट करें!"
+                    )
+                    "1_day_before" -> NotificationContent(
+                        title = "$localizedType: $docTitle (कल समाप्त होगा)",
+                        message = "आपका सहेजा हुआ दस्तावेज़ कल ($formattedDate) समाप्त हो जाएगा। कृपया तैयार रखें!"
+                    )
+                    else -> NotificationContent(
+                        title = "$localizedType: $docTitle (समय सीमा समाप्त)",
+                        message = "आपका सहेजा हुआ दस्तावेज़ $formattedDate को समाप्त हो गया। कृपया तुरंत अपडेट करें!"
+                    )
+                }
+                else -> when (alertType) {
+                    "7_days_before" -> NotificationContent(
+                        title = "$localizedType: $docTitle (Due in 7 Days)",
+                        message = "Your saved document expires in 7 days ($formattedDate). Please plan to update it."
+                    )
+                    "1_day_before" -> NotificationContent(
+                        title = "$localizedType: $docTitle (Due Tomorrow)",
+                        message = "Your saved document expires tomorrow ($formattedDate). Please get it ready!"
+                    )
+                    else -> NotificationContent(
+                        title = "$localizedType: $docTitle (Expired)",
+                        message = "Your saved document expired on $formattedDate. Please update it immediately!"
+                    )
+                }
+            }
+        }
+
+        fun buildReminderNotificationContent(
+            title: String,
+            description: String,
+            reminderDate: Long,
+            isOverdue: Boolean,
+            langCode: String?
+        ): NotificationContent {
+            val code = resolveLanguageCode(langCode)
+            val formattedDate = formatNotificationDate(reminderDate)
+            val localizedTitle = localizeReminderTitle(title, code)
+            val localizedDesc = localizeReminderDescription(description, code)
+            return when (code) {
+                "te" -> if (isOverdue) {
+                    NotificationContent(
+                        title = "మనవాహన: $localizedTitle (గడువు ముగిసింది)",
+                        message = if (localizedDesc.isNotEmpty()) {
+                            "గడువు తేదీ: $formattedDate. $localizedDesc"
+                        } else {
+                            "గడువు తేదీ: $formattedDate."
+                        }
+                    )
+                } else {
+                    NotificationContent(
+                        title = "మనవాహన: $localizedTitle (త్వరలో ఉంది)",
+                        message = localizedDesc.ifEmpty { "మీకు ఒక రిమైండర్ టాస్క్ ఉంది. గడువు తేదీ: $formattedDate" }
+                    )
+                }
+                "hi" -> if (isOverdue) {
+                    NotificationContent(
+                        title = "ManaVahana: $localizedTitle (समय सीमा पार)",
+                        message = if (localizedDesc.isNotEmpty()) {
+                            "अंतिम तिथि: $formattedDate। $localizedDesc"
+                        } else {
+                            "अंतिम तिथि: $formattedDate।"
+                        }
+                    )
+                } else {
+                    NotificationContent(
+                        title = "ManaVahana: $localizedTitle (आगामी)",
+                        message = localizedDesc.ifEmpty { "आपके पास एक अनुस्मारक कार्य है। अंतिम तिथि: $formattedDate" }
+                    )
+                }
+                else -> if (isOverdue) {
+                    NotificationContent(
+                        title = "ManaVahana: $localizedTitle (Overdue)",
+                        message = if (localizedDesc.isNotEmpty()) {
+                            "Due date: $formattedDate. $localizedDesc"
+                        } else {
+                            "Due date: $formattedDate."
+                        }
+                    )
+                } else {
+                    NotificationContent(
+                        title = "ManaVahana: $localizedTitle (Due Soon)",
+                        message = localizedDesc.ifEmpty { "You have a reminder task due on $formattedDate." }
+                    )
+                }
+            }
+        }
+
+        fun buildVehicleInsuranceNotificationContent(
+            vehicleName: String,
+            expiryDate: Long,
+            isOverdue: Boolean,
+            langCode: String?
+        ): NotificationContent {
+            val code = resolveLanguageCode(langCode)
+            val formattedDate = formatNotificationDate(expiryDate)
+            return when (code) {
+                "te" -> if (isOverdue) {
+                    NotificationContent(
+                        title = "$vehicleName ఇన్సూరెన్స్ (గడువు ముగిసింది!)",
+                        message = "మీ వాహన ఇన్సూరెన్స్ $formattedDate తేదీతో ముగిసింది. దయచేసి వెంటనే రిన్యూ చేయండి!"
+                    )
+                } else {
+                    NotificationContent(
+                        title = "$vehicleName ఇన్సూరెన్స్ (త్వరలో ముగియనుంది)",
+                        message = "మీ ఇన్సూరెన్స్ $formattedDate తేదీతో ముగియనుంది. ఇప్పుడే రిన్యూ చేసుకోండి!"
+                    )
+                }
+                "hi" -> if (isOverdue) {
+                    NotificationContent(
+                        title = "$vehicleName बीमा (समय सीमा समाप्त!)",
+                        message = "आपका वाहन बीमा $formattedDate को समाप्त हो गया। कृपया तुरंत रिन्यू करें!"
+                    )
+                } else {
+                    NotificationContent(
+                        title = "$vehicleName बीमा (जल्द समाप्त होगा)",
+                        message = "आपका वाहन बीमा $formattedDate को समाप्त होने वाला है। अभी रिन्यू करें!"
+                    )
+                }
+                else -> if (isOverdue) {
+                    NotificationContent(
+                        title = "$vehicleName Insurance (Expired)",
+                        message = "Your vehicle insurance expired on $formattedDate. Please renew immediately!"
+                    )
+                } else {
+                    NotificationContent(
+                        title = "$vehicleName Insurance (Due Soon)",
+                        message = "Your vehicle insurance expires on $formattedDate. Renew now!"
+                    )
+                }
+            }
+        }
+
+        fun buildVehiclePollutionNotificationContent(
+            vehicleName: String,
+            expiryDate: Long,
+            isOverdue: Boolean,
+            langCode: String?
+        ): NotificationContent {
+            val code = resolveLanguageCode(langCode)
+            val formattedDate = formatNotificationDate(expiryDate)
+            return when (code) {
+                "te" -> if (isOverdue) {
+                    NotificationContent(
+                        title = "$vehicleName పొల్యూషన్ సర్టిఫికేట్ (గడువు ముగిసింది!)",
+                        message = "మీ పొల్యూషన్ సర్టిఫికేట్ $formattedDate నాటికి ముగిసింది. వెంటనే కొత్తది పొందండి!"
+                    )
+                } else {
+                    NotificationContent(
+                        title = "$vehicleName పొల్యూషన్ సర్టిఫికేట్ (త్వరలో ముగియనుంది)",
+                        message = "మీ పొల్యూషన్ సర్టిఫికేట్ $formattedDate తో ముగియనుంది. తనిఖీ చేయించుకోండి!"
+                    )
+                }
+                "hi" -> if (isOverdue) {
+                    NotificationContent(
+                        title = "$vehicleName प्रदूषण प्रमाणपत्र (समय सीमा समाप्त!)",
+                        message = "आपका प्रदूषण प्रमाणपत्र $formattedDate को समाप्त हो गया। कृपया नया प्रमाणपत्र प्राप्त करें!"
+                    )
+                } else {
+                    NotificationContent(
+                        title = "$vehicleName प्रदूषण प्रमाणपत्र (जल्द समाप्त होगा)",
+                        message = "आपका प्रदूषण प्रमाणपत्र $formattedDate को समाप्त होने वाला है। कृपया जांच करवाएं!"
+                    )
+                }
+                else -> if (isOverdue) {
+                    NotificationContent(
+                        title = "$vehicleName Pollution Certificate (Expired)",
+                        message = "Your pollution certificate expired on $formattedDate. Please obtain a new certificate!"
+                    )
+                } else {
+                    NotificationContent(
+                        title = "$vehicleName Pollution Certificate (Due Soon)",
+                        message = "Your pollution certificate expires on $formattedDate. Please get a PUC check done!"
+                    )
+                }
+            }
+        }
+
+        fun buildVaultDocumentNotificationContent(
+            docType: String,
+            docTitle: String,
+            expiryDate: Long,
+            isOverdue: Boolean,
+            langCode: String?
+        ): NotificationContent {
+            val code = resolveLanguageCode(langCode)
+            val formattedDate = formatNotificationDate(expiryDate)
+            val localizedType = com.manavahana.ui.Localizer.getLocalizedText(docType, code)
+            return when (code) {
+                "te" -> if (isOverdue) {
+                    NotificationContent(
+                        title = "$localizedType: $docTitle (గడువు ముగిసింది!)",
+                        message = "మీ సేవ్ చేసిన డాక్యుమెంట్ $formattedDate తేదీతో ముగిసింది. దయచేసి అప్‌డేట్ చేయండి!"
+                    )
+                } else {
+                    NotificationContent(
+                        title = "$localizedType: $docTitle (త్వరలో ముగియనుంది)",
+                        message = "మీ డాక్యుమెంట్ గడువు $formattedDate తేదీతో ముగియనుంది. దయచేసి అప్‌డేట్ చేయండి!"
+                    )
+                }
+                "hi" -> if (isOverdue) {
+                    NotificationContent(
+                        title = "$localizedType: $docTitle (समय सीमा समाप्त!)",
+                        message = "आपका सहेजा हुआ दस्तावेज़ $formattedDate को समाप्त हो गया। कृपया अपडेट करें!"
+                    )
+                } else {
+                    NotificationContent(
+                        title = "$localizedType: $docTitle (जल्द समाप्त होगा)",
+                        message = "आपके दस्तावेज़ की समय सीमा $formattedDate को समाप्त हो रही है। कृपया समय पर अपडेट करें!"
+                    )
+                }
+                else -> if (isOverdue) {
+                    NotificationContent(
+                        title = "$localizedType: $docTitle (Expired)",
+                        message = "Your saved document expired on $formattedDate. Please update it!"
+                    )
+                } else {
+                    NotificationContent(
+                        title = "$localizedType: $docTitle (Due Soon)",
+                        message = "Your document expires on $formattedDate. Please renew in time."
+                    )
+                }
+            }
+        }
     }
 
     override suspend fun doWork(): Result {
         val app = applicationContext as? ManaVahanaApplication ?: return Result.failure()
         val repository = app.repository
+        val langCode = resolveLanguageCode(app.userPreferencesRepository.selectedLanguage.firstOrNull())
 
         // Check for notifications permission first on newer devices
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
@@ -171,19 +504,14 @@ class ReminderWorker(
                 !isDocumentSuperseded(document, resolution.latestDocExpiryByVehicleAndCat, currentTime)
 
             if (isValidAlert && document != null && document.expiryDate != null) {
-                val sdf = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
-                val formattedDate = sdf.format(Date(document.expiryDate))
-                val title = when (alertType) {
-                    "7_days_before" -> "${document.docType}: ${document.title} (Due in 7 Days / త్వరలో ముగియనుంది)"
-                    "1_day_before" -> "${document.docType}: ${document.title} (Due Tomorrow / రేపటితో ముగియనుంది)"
-                    else -> "${document.docType}: ${document.title} (Missed / కాలపరిమితి ముగిసింది)"
-                }
-                val message = when (alertType) {
-                    "7_days_before" -> "మీ సేవ్ చేసిన డాక్యుమెంట్ గడువు 7 రోజుల్లో (${formattedDate}) ముగుస్తుంది (Due Soon). దయచేసి అప్‌డేట్ చూసుకోండి!"
-                    "1_day_before" -> "మీ సేవ్ చేసిన డాక్యుమెంట్ గడువు రేపటితో (${formattedDate}) ముగుస్తుంది (Due Tomorrow). దయచేసి సిద్ధం చేసుకోండి!"
-                    else -> "మీ సేవ్ చేసిన డాక్యుమెంట్ గడువు (${formattedDate}) నాటికి ముగిసింది (Missed). దయచేసి వెంటనే అప్‌డేట్ చేయండి!"
-                }
-                sendNotification(DocumentNotificationScheduler.documentNotificationId(document.id), title, message)
+                val content = buildDirectedDocumentAlertContent(
+                    docType = document.docType,
+                    docTitle = document.title,
+                    expiryDate = document.expiryDate,
+                    alertType = alertType,
+                    langCode = langCode
+                )
+                sendNotification(DocumentNotificationScheduler.documentNotificationId(document.id), content.title, content.message)
             } else {
                 DocumentNotificationScheduler.cancelDocumentNotification(applicationContext, docId)
             }
@@ -191,7 +519,6 @@ class ReminderWorker(
         }
 
         val notifyThreshold = NOTIFY_THRESHOLD_MS // 7 days ahead for proactive warning
-        val sdf = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
 
         // 1. Check Explicit Reminders
         val reminders = repository.pendingReminders.firstOrNull() ?: emptyList()
@@ -203,20 +530,25 @@ class ReminderWorker(
             }
 
             val diff = reminder.reminderDate - currentTime
-            val reminderTitle = reminder.title
             val notifId = DocumentNotificationScheduler.reminderNotificationId(reminder.id)
             if (diff in 0..notifyThreshold) {
-                sendNotification(
-                    id = notifId,
-                    title = "ManaVahana: $reminderTitle (Due / త్వరలో ఉంది)",
-                    message = reminder.description.ifEmpty { "మీకు ఒక రిమైండర్ టాస్క్ ఉంది. గడువు: ${sdf.format(Date(reminder.reminderDate))}" }
+                val content = buildReminderNotificationContent(
+                    title = reminder.title,
+                    description = reminder.description,
+                    reminderDate = reminder.reminderDate,
+                    isOverdue = false,
+                    langCode = langCode
                 )
+                sendNotification(id = notifId, title = content.title, message = content.message)
             } else if (diff < 0) {
-                sendNotification(
-                    id = notifId,
-                    title = "ManaVahana: $reminderTitle (Missed / గడువు ముగిసింది)",
-                    message = "గడువు తేదీ: ${sdf.format(Date(reminder.reminderDate))}. ${reminder.description}"
+                val content = buildReminderNotificationContent(
+                    title = reminder.title,
+                    description = reminder.description,
+                    reminderDate = reminder.reminderDate,
+                    isOverdue = true,
+                    langCode = langCode
                 )
+                sendNotification(id = notifId, title = content.title, message = content.message)
             } else {
                 DocumentNotificationScheduler.cancelNotification(applicationContext, notifId)
             }
@@ -240,18 +572,14 @@ class ReminderWorker(
             val insNotifId = DocumentNotificationScheduler.vehicleInsuranceNotificationId(vehicle.id)
             if (effectiveIns > 0) {
                 val insDiff = effectiveIns - currentTime
-                if (insDiff in 0..notifyThreshold) {
-                    sendNotification(
-                        id = insNotifId,
-                        title = "${vehicle.vehicleName} ఇన్సూరెన్స్ (Due Soon)",
-                        message = "మీ ఇన్సూరెన్స్ ${sdf.format(Date(effectiveIns))} తేదీతో ముగియనుంది (Due). ఇప్పుడే రిన్యూ చేసుకోండి!"
+                if (insDiff in 0..notifyThreshold || insDiff < 0) {
+                    val content = buildVehicleInsuranceNotificationContent(
+                        vehicleName = vehicle.vehicleName,
+                        expiryDate = effectiveIns,
+                        isOverdue = insDiff < 0,
+                        langCode = langCode
                     )
-                } else if (insDiff < 0) {
-                    sendNotification(
-                        id = insNotifId,
-                        title = "${vehicle.vehicleName} ఇన్సూరెన్స్ (Missed / గడువు ముగిసింది!)",
-                        message = "మీ వాహన ఇన్సూరెన్స్ ${sdf.format(Date(effectiveIns))} తేదీతో ముగిసింది (Missed). దయచేసి వెంటనే రిన్యూ చేయండి!"
-                    )
+                    sendNotification(id = insNotifId, title = content.title, message = content.message)
                 } else {
                     DocumentNotificationScheduler.cancelNotification(applicationContext, insNotifId)
                 }
@@ -263,18 +591,14 @@ class ReminderWorker(
             val polNotifId = DocumentNotificationScheduler.vehiclePollutionNotificationId(vehicle.id)
             if (effectivePol > 0) {
                 val polDiff = effectivePol - currentTime
-                if (polDiff in 0..notifyThreshold) {
-                    sendNotification(
-                        id = polNotifId,
-                        title = "${vehicle.vehicleName} పొల్యూషన్ సర్టిఫికేట్ (Due Soon)",
-                        message = "మీ పొల్యూషన్ సర్టిఫికేట్ ${sdf.format(Date(effectivePol))} తో ముగియనుంది (Due). తనిఖీ చేయించుకోండి!"
+                if (polDiff in 0..notifyThreshold || polDiff < 0) {
+                    val content = buildVehiclePollutionNotificationContent(
+                        vehicleName = vehicle.vehicleName,
+                        expiryDate = effectivePol,
+                        isOverdue = polDiff < 0,
+                        langCode = langCode
                     )
-                } else if (polDiff < 0) {
-                    sendNotification(
-                        id = polNotifId,
-                        title = "${vehicle.vehicleName} పొల్యూషన్ సర్టిఫికేట్ (Missed / గడువు ముగిసింది!)",
-                        message = "మీ పొల్యూషన్ సర్టిఫికేట్ ${sdf.format(Date(effectivePol))} నాటికి ముగిసింది (Missed). వెంటనే కొత్తది పొందండి!"
-                    )
+                    sendNotification(id = polNotifId, title = content.title, message = content.message)
                 } else {
                     DocumentNotificationScheduler.cancelNotification(applicationContext, polNotifId)
                 }
@@ -293,18 +617,15 @@ class ReminderWorker(
                     continue
                 }
                 val docDiff = expiry - currentTime
-                if (docDiff in 0..notifyThreshold) {
-                    sendNotification(
-                        id = docNotifId,
-                        title = "${document.docType}: ${document.title} (Due Soon)",
-                        message = "మీ డాక్యుమెంట్ గడువు ${sdf.format(Date(expiry))} తేదీతో ముగియనుంది (Due Soon)!"
+                if (docDiff in 0..notifyThreshold || docDiff < 0) {
+                    val content = buildVaultDocumentNotificationContent(
+                        docType = document.docType,
+                        docTitle = document.title,
+                        expiryDate = expiry,
+                        isOverdue = docDiff < 0,
+                        langCode = langCode
                     )
-                } else if (docDiff < 0) {
-                    sendNotification(
-                        id = docNotifId,
-                        title = "${document.docType}: ${document.title} (Missed / గడువు ముగిసింది!)",
-                        message = "మీ సేవ్ చేసిన డాక్యుమెంట్ ${sdf.format(Date(expiry))} తేదీతో ముగిసింది (Missed). దయచేసి అప్‌డేట్ చేయండి!"
-                    )
+                    sendNotification(id = docNotifId, title = content.title, message = content.message)
                 } else {
                     DocumentNotificationScheduler.cancelNotification(applicationContext, docNotifId)
                 }
@@ -409,12 +730,12 @@ class ReminderWorker(
 
         val app = applicationContext as? ManaVahanaApplication
         val rawLang = app?.userPreferencesRepository?.selectedLanguage?.firstOrNull()
-        val langCode = if (rawLang.isNullOrEmpty()) "en" else rawLang
+        val langCode = resolveLanguageCode(rawLang)
 
         val title = com.manavahana.ui.Localizer.get("update_available_title", langCode)
         val template = com.manavahana.ui.Localizer.get("update_available_desc", langCode)
         val desc = template.replace("%1\$s", version)
-        val actionTitle = if (langCode == "te") "ఇప్పుడే అప్‌డేట్ చేయండి" else "Update Now"
+        val actionTitle = com.manavahana.ui.Localizer.get("update_now", langCode)
 
         val intent = Intent(applicationContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
@@ -483,7 +804,7 @@ class ReminderWorker(
         }
     }
 
-    private suspend fun sendNotification(id: Int, title: String, message: String) {
+    private fun sendNotification(id: Int, title: String, message: String) {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             if (androidx.core.content.ContextCompat.checkSelfPermission(
                     applicationContext,
@@ -493,12 +814,6 @@ class ReminderWorker(
                 return
             }
         }
-
-        val app = applicationContext as? ManaVahanaApplication
-        val rawLang = app?.userPreferencesRepository?.selectedLanguage?.firstOrNull()
-        val langCode = if (rawLang.isNullOrEmpty()) "en" else rawLang
-        val translatedTitle = com.manavahana.ui.Localizer.translate(title, langCode)
-        val translatedMessage = com.manavahana.ui.Localizer.translate(message, langCode)
 
         val intent = Intent(applicationContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
@@ -512,9 +827,9 @@ class ReminderWorker(
 
         val notification = NotificationCompat.Builder(applicationContext, "manavahana_reminders")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle(translatedTitle)
-            .setContentText(translatedMessage)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(translatedMessage))
+            .setContentTitle(title)
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)

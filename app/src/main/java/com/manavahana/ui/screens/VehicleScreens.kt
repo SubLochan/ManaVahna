@@ -34,7 +34,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.manavahana.data.model.*
+import com.manavahana.ocr.ImageTextExtractor
+import com.manavahana.ocr.RecordImageParsers
 import com.manavahana.ui.ManaVahanaViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import android.widget.Toast
 import java.text.SimpleDateFormat
@@ -103,6 +106,45 @@ fun AddVehicleScreen(
     var pollutionExpiry by remember { mutableStateOf(System.currentTimeMillis() + 180L * 24 * 60 * 60 * 1000) }
 
     val sdf = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault())
+    val coroutineScope = rememberCoroutineScope()
+    var vehicleScanState by remember { mutableStateOf<RecordScanUiState>(RecordScanUiState.Idle) }
+
+    fun handleAddVehicleScan(uri: android.net.Uri) {
+        coroutineScope.launch {
+            vehicleScanState = RecordScanUiState.Scanning
+            try {
+                val ocr = ImageTextExtractor.extractTextFromUri(context, uri)
+                val parsed = RecordImageParsers.parseVehicleInfo(ocr.orderedLines)
+                val count = parsed.detectedFieldCount()
+                if (count == 0) {
+                    vehicleScanState = RecordScanUiState.NoTextFound
+                } else {
+                    parsed.vehicleNumber?.let { number = it }
+                    parsed.brand?.let { brand = it }
+                    parsed.model?.let { model = it }
+                    parsed.vehicleType?.let { if (it in vehicleTypes) selectedType = it }
+                    parsed.fuelType?.let { if (it in fuelTypes) selectedFuel = it }
+                    parsed.purchaseDateMillis?.let { purchaseDate = it }
+                    parsed.insuranceExpiryMillis?.let { insuranceExpiry = it }
+                    parsed.pollutionExpiryMillis?.let { pollutionExpiry = it }
+                    if (name.isBlank()) {
+                        val suggested = listOfNotNull(parsed.brand, parsed.model).joinToString(" ").trim()
+                        if (suggested.isNotBlank()) name = suggested
+                    }
+                    val msg = when (langCode) {
+                        "te" -> "$count ఫీల్డ్‌లు పూరించబడ్డాయి — సేవ్ చేసే ముందు సరిచూసుకోండి"
+                        "hi" -> "$count फ़ील्ड भरे गए — सेव करने से पहले जांचें"
+                        else -> "$count field(s) pre-filled from image — review before saving"
+                    }
+                    vehicleScanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                vehicleScanState = RecordScanUiState.Error(e.localizedMessage ?: "Failed to scan image.")
+            }
+        }
+    }
 
     // Photo picker launcher
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -206,6 +248,36 @@ fun AddVehicleScreen(
                     Text(getLocalizedText("Select vehicle photo", langCode), fontSize = 13.sp)
                 }
             }
+        }
+
+        // Scan RC Card / PUC / Number Plate (Offline OCR)
+        item {
+            ScanImageActionCard(
+                title = when (langCode) {
+                    "te" -> "RC / PUC / నంబర్ ప్లేట్ స్కాన్"
+                    "hi" -> "RC / PUC / नंबर प्लेट स्कैन"
+                    else -> "Scan RC / PUC / Number Plate"
+                },
+                subtitle = when (langCode) {
+                    "te" -> "నంబర్, బ్రాండ్, మోడల్, PUC & ఇన్సూరెన్స్ గడువు తేదీలను నింపండి"
+                    "hi" -> "नंबर, ब्रांड, मॉडल, PUC और बीमा समाप्ति तिथि भरें"
+                    else -> "Pre-fill plate, brand, model, fuel, insurance & PUC expiry"
+                },
+                scanState = vehicleScanState,
+                accentColor = MaterialTheme.colorScheme.primary,
+                onImageUriReady = { handleAddVehicleScan(it) },
+                onClearStatus = { vehicleScanState = RecordScanUiState.Idle },
+                extraSuccessActionLabel = when (langCode) {
+                    "te" -> "వాహన ఫోటోగా సెట్ చేయండి"
+                    "hi" -> "वाहन फ़ोटो के रूप में सेट करें"
+                    else -> "Set as Vehicle Photo"
+                },
+                onExtraSuccessAction = { scannedUri ->
+                    val localPath = copyUriToInternalStorage(context, scannedUri, "vehicle_img")
+                    vehicleImage = localPath ?: scannedUri.toString()
+                    Toast.makeText(context, "Vehicle photo updated", Toast.LENGTH_SHORT).show()
+                }
+            )
         }
 
         item {
@@ -417,6 +489,7 @@ fun VehicleDetailsScreen(
 ) {
     val context = LocalContext.current
     val langCode = com.manavahana.ui.LocalAppLanguage.current
+    val coroutineScope = rememberCoroutineScope()
     LaunchedEffect(vehicleId) {
         viewModel.selectVehicle(vehicleId)
     }
@@ -454,6 +527,8 @@ fun VehicleDetailsScreen(
     var serviceCost by remember { mutableStateOf("") }
     var serviceNotes by remember { mutableStateOf("") }
     var nextServiceDate by remember { mutableStateOf(0L) }
+    var serviceBillPhoto by remember { mutableStateOf<String?>(null) }
+    var serviceScanState by remember { mutableStateOf<RecordScanUiState>(RecordScanUiState.Idle) }
 
     var showAddFuelDialog by remember { mutableStateOf(false) }
     var editingFuelLog by remember { mutableStateOf<FuelLog?>(null) }
@@ -464,14 +539,18 @@ fun VehicleDetailsScreen(
     var expenseCategory by remember { mutableStateOf("Fuel") }
     var expenseAmount by remember { mutableStateOf("") }
     var expenseNotes by remember { mutableStateOf("") }
+    var expenseScanState by remember { mutableStateOf<RecordScanUiState>(RecordScanUiState.Idle) }
+    var editVehicleScanState by remember { mutableStateOf<RecordScanUiState>(RecordScanUiState.Idle) }
 
     var showAddDocumentDialog by remember { mutableStateOf(false) }
     var editingDocument by remember { mutableStateOf<Document?>(null) }
+    var previewingDocument by remember { mutableStateOf<Document?>(null) }
     var renewingDocument by remember { mutableStateOf<Document?>(null) }
     var docType by remember { mutableStateOf("RC") }
     var docTitle by remember { mutableStateOf("") }
     var docExpiryDate by remember { mutableStateOf(0L) }
     var docDocumentPath by remember { mutableStateOf<String?>(null) }
+    var docScanState by remember { mutableStateOf<RecordScanUiState>(RecordScanUiState.Idle) }
 
     val sdf = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault())
 
@@ -490,9 +569,42 @@ fun VehicleDetailsScreen(
         serviceCost = ""
         serviceNotes = ""
         nextServiceDate = 0L
+        serviceBillPhoto = null
+        serviceScanState = RecordScanUiState.Idle
     }
 
-
+    fun handleDetailServiceScan(uri: android.net.Uri) {
+        coroutineScope.launch {
+            serviceScanState = RecordScanUiState.Scanning
+            try {
+                val ocr = ImageTextExtractor.extractTextFromUri(context, uri)
+                val parsed = RecordImageParsers.parseServiceBill(ocr.orderedLines)
+                serviceBillPhoto = copyUriToInternalStorage(context, uri, "service_bill") ?: uri.toString()
+                val count = parsed.detectedFieldCount()
+                if (count == 0) {
+                    serviceScanState = RecordScanUiState.NoTextFound
+                } else {
+                    parsed.serviceCenter?.let { serviceCenter = it }
+                    parsed.cost?.let { serviceCost = FuelEntryCalculations.formatDecimal(it) }
+                    parsed.odometerReading?.let { serviceOdometer = FuelEntryCalculations.formatDecimal(it) }
+                    parsed.serviceType?.let { serviceType = it }
+                    parsed.serviceDateMillis?.let { serviceDate = it }
+                    parsed.nextServiceDateMillis?.let { nextServiceDate = it }
+                    parsed.notes?.let { serviceNotes = it }
+                    val msg = when (langCode) {
+                        "te" -> "$count ఫీల్డ్‌లు పూరించబడ్డాయి & బిల్ ఫోటో జతచేయబడింది"
+                        "hi" -> "$count फ़ील्ड भरे गए और बिल फ़ोटो जोड़ी गई"
+                        else -> "$count field(s) pre-filled & bill photo attached"
+                    }
+                    serviceScanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                serviceScanState = RecordScanUiState.Error(e.localizedMessage ?: "Failed to scan bill.")
+            }
+        }
+    }
 
     fun resetExpenseFields() {
         editingExpense = null
@@ -500,6 +612,69 @@ fun VehicleDetailsScreen(
         expenseCategory = "Fuel"
         expenseAmount = ""
         expenseNotes = ""
+        expenseScanState = RecordScanUiState.Idle
+    }
+
+    fun handleDetailExpenseScan(uri: android.net.Uri) {
+        coroutineScope.launch {
+            expenseScanState = RecordScanUiState.Scanning
+            try {
+                val ocr = ImageTextExtractor.extractTextFromUri(context, uri)
+                val parsed = RecordImageParsers.parseExpenseReceipt(ocr.orderedLines)
+                val count = parsed.detectedFieldCount()
+                if (count == 0) {
+                    expenseScanState = RecordScanUiState.NoTextFound
+                } else {
+                    parsed.amount?.let { expenseAmount = FuelEntryCalculations.formatDecimal(it) }
+                    parsed.category?.let { expenseCategory = it }
+                    parsed.expenseDateMillis?.let { expenseDate = it }
+                    parsed.notes?.let { expenseNotes = it }
+                    val msg = when (langCode) {
+                        "te" -> "$count ఫీల్డ్‌లు పూరించబడ్డాయి — సరిచూసుకోండి"
+                        "hi" -> "$count फ़ील्ड भरे गए — जांचें"
+                        else -> "$count field(s) pre-filled — review before saving"
+                    }
+                    expenseScanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                expenseScanState = RecordScanUiState.Error(e.localizedMessage ?: "Failed to scan receipt.")
+            }
+        }
+    }
+
+    fun handleEditVehicleScan(uri: android.net.Uri) {
+        coroutineScope.launch {
+            editVehicleScanState = RecordScanUiState.Scanning
+            try {
+                val ocr = ImageTextExtractor.extractTextFromUri(context, uri)
+                val parsed = RecordImageParsers.parseVehicleInfo(ocr.orderedLines)
+                val count = parsed.detectedFieldCount()
+                if (count == 0) {
+                    editVehicleScanState = RecordScanUiState.NoTextFound
+                } else {
+                    parsed.vehicleNumber?.let { editNumber = it }
+                    parsed.brand?.let { editBrand = it }
+                    parsed.model?.let { editModel = it }
+                    parsed.vehicleType?.let { editType = it }
+                    parsed.fuelType?.let { editFuel = it }
+                    parsed.purchaseDateMillis?.let { editPurchaseDate = it }
+                    parsed.insuranceExpiryMillis?.let { editInsuranceExpiry = it }
+                    parsed.pollutionExpiryMillis?.let { editPollutionExpiry = it }
+                    val msg = when (langCode) {
+                        "te" -> "$count ఫీల్డ్‌లు పూరించబడ్డాయి — సరిచూసుకోండి"
+                        "hi" -> "$count फ़ील्ड भरे गए — जांचें"
+                        else -> "$count field(s) pre-filled — review before saving"
+                    }
+                    editVehicleScanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                editVehicleScanState = RecordScanUiState.Error(e.localizedMessage ?: "Failed to scan image.")
+            }
+        }
     }
 
     fun resetDocumentFields() {
@@ -508,6 +683,50 @@ fun VehicleDetailsScreen(
         docTitle = ""
         docExpiryDate = 0L
         docDocumentPath = null
+        docScanState = RecordScanUiState.Idle
+    }
+
+    fun handleDetailDocumentScan(uri: android.net.Uri) {
+        val localPath = copyUriToInternalStorage(context, uri, "doc")
+        docDocumentPath = localPath ?: uri.toString()
+        val allowedDocTypes = listOf("RC", "Insurance", "Pollution Certificate", "License", "Service Bills")
+        coroutineScope.launch {
+            docScanState = RecordScanUiState.Scanning
+            try {
+                val ocr = ImageTextExtractor.extractTextFromDocumentUri(context, uri)
+                val parsed = RecordImageParsers.parseDocumentInfo(ocr.orderedLines, hintDocType = docType)
+                parsed.docType?.let { detected ->
+                    if (detected in allowedDocTypes) docType = detected
+                }
+                if (docTitle.isBlank()) {
+                    docTitle = parsed.title ?: "$docType Document"
+                }
+                parsed.expiryDateMillis?.let { docExpiryDate = it }
+                val count = parsed.detectedFieldCount()
+                if (count == 0) {
+                    docScanState = RecordScanUiState.NoTextFound
+                } else {
+                    val msg = if (parsed.expiryDateMillis != null) {
+                        when (langCode) {
+                            "te" -> "గడువు తేదీ & పత్రం వివరాలు పూరించబడ్డాయి"
+                            "hi" -> "समाप्ति तिथि और विवरण भरे गए"
+                            else -> "Expiry date & details pre-filled — review before saving"
+                        }
+                    } else {
+                        when (langCode) {
+                            "te" -> "$count వివరాలు కనుగొనబడ్డాయి — గడువు తేదీ సరిచూసుకోండి"
+                            "hi" -> "$count विवरण मिले — समाप्ति तिथि जांचें"
+                            else -> "$count detail(s) detected — review expiry date"
+                        }
+                    }
+                    docScanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                docScanState = RecordScanUiState.Error(e.localizedMessage ?: "Failed to scan document.")
+            }
+        }
     }
 
     // Picker launcher for Editing:
@@ -529,15 +748,7 @@ fun VehicleDetailsScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri: android.net.Uri? ->
         if (uri != null) {
-            val localPath = copyUriToInternalStorage(context, uri, "doc")
-            if (localPath != null) {
-                docDocumentPath = localPath
-            } else {
-                docDocumentPath = uri.toString()
-            }
-            if (docTitle.isBlank()) {
-                docTitle = "$docType Document"
-            }
+            handleDetailDocumentScan(uri)
         }
     }
 
@@ -545,11 +756,7 @@ fun VehicleDetailsScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: android.net.Uri? ->
         if (uri != null) {
-            val localPath = copyUriToInternalStorage(context, uri, "doc_photo")
-            docDocumentPath = localPath ?: uri.toString()
-            if (docTitle.isBlank()) {
-                docTitle = "$docType Document"
-            }
+            handleDetailDocumentScan(uri)
         }
     }
 
@@ -571,6 +778,59 @@ fun VehicleDetailsScreen(
                 title = { Text(titleText) },
                 text = {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        item {
+                            ScanImageActionCard(
+                                title = when (langCode) {
+                                    "te" -> "సర్వీస్ బిల్ స్కాన్ చేయండి"
+                                    "hi" -> "सर्विस बिल स्कैन करें"
+                                    else -> "Scan Service Bill / Invoice"
+                                },
+                                subtitle = when (langCode) {
+                                    "te" -> "సెంటర్, ఖర్చు, ఓడోమీటర్ & బిల్ ఫోటో పూరించండి"
+                                    "hi" -> "सर्विस सेंटर, खर्च, ओडोमीटर और बिल फ़ोटो भरें"
+                                    else -> "Pre-fill center, cost, odometer & attach bill photo"
+                                },
+                                scanState = serviceScanState,
+                                accentColor = MaterialTheme.colorScheme.primary,
+                                onImageUriReady = { handleDetailServiceScan(it) },
+                                onClearStatus = { serviceScanState = RecordScanUiState.Idle }
+                            )
+                        }
+                        if (!serviceBillPhoto.isNullOrBlank()) {
+                            item {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(Icons.Default.ReceiptLong, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                            Text(
+                                                text = when (langCode) {
+                                                    "te" -> "సర్వీస్ బిల్ ఫోటో జతచేయబడింది"
+                                                    "hi" -> "सर्विस बिल फ़ोटो संलग्न है"
+                                                    else -> "Service bill photo attached"
+                                                },
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
+                                        IconButton(onClick = { serviceBillPhoto = null }, modifier = Modifier.size(28.dp)) {
+                                            Icon(Icons.Default.Close, contentDescription = "Remove bill photo", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         item {
                             OutlinedTextField(
                                 value = serviceType,
@@ -647,7 +907,8 @@ fun VehicleDetailsScreen(
                                     serviceCenter = serviceCenter,
                                     cost = serviceCost.trim().toDoubleOrNull() ?: 0.0,
                                     notes = serviceNotes,
-                                    nextServiceDate = nextServiceDate
+                                    nextServiceDate = nextServiceDate,
+                                    billPhoto = serviceBillPhoto
                                 )
                                 if (editingServiceLog != null) {
                                     viewModel.updateServiceLog(newLog)
@@ -704,6 +965,24 @@ fun VehicleDetailsScreen(
                 title = { Text(titleText) },
                 text = {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        item {
+                            ScanImageActionCard(
+                                title = when (langCode) {
+                                    "te" -> "ఖర్చు రసీదు స్కాన్ చేయండి"
+                                    "hi" -> "खर्च रसीद स्कैन करें"
+                                    else -> "Scan Expense Receipt"
+                                },
+                                subtitle = when (langCode) {
+                                    "te" -> "మొత్తం, వర్గం & తేదీని ఆఫ్‌లైన్‌లో పూరించండి"
+                                    "hi" -> "राशि, श्रेणी और तारीख ऑफ़लाइन भरें"
+                                    else -> "Pre-fill amount, category, date & notes offline"
+                                },
+                                scanState = expenseScanState,
+                                accentColor = MaterialTheme.colorScheme.primary,
+                                onImageUriReady = { handleDetailExpenseScan(it) },
+                                onClearStatus = { expenseScanState = RecordScanUiState.Idle }
+                            )
+                        }
                         item {
                             var expandedCat by remember { mutableStateOf(false) }
                             Box {
@@ -795,6 +1074,24 @@ fun VehicleDetailsScreen(
                 title = { Text(titleText) },
                 text = {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        item {
+                            ScanImageActionCard(
+                                title = when (langCode) {
+                                    "te" -> "PUC / ఇన్సూరెన్స్ / RC స్కాన్ చేయండి"
+                                    "hi" -> "PUC / बीमा / RC स्कैन करें"
+                                    else -> "Scan PUC / Insurance / RC"
+                                },
+                                subtitle = when (langCode) {
+                                    "te" -> "ఫోటో నుండి గడువు తేదీ, రకం & శీర్షికను ఆటోమేటిక్‌గా నింపండి"
+                                    "hi" -> "फ़ोटो से समाप्ति तिथि, प्रकार और शीर्षक ऑटो-भरें"
+                                    else -> "Auto-fill expiry date & type from photo offline"
+                                },
+                                scanState = docScanState,
+                                accentColor = MaterialTheme.colorScheme.primary,
+                                onImageUriReady = { handleDetailDocumentScan(it) },
+                                onClearStatus = { docScanState = RecordScanUiState.Idle }
+                            )
+                        }
                         item {
                             var expandedDoc by remember { mutableStateOf(false) }
                             Box {
@@ -919,7 +1216,7 @@ fun VehicleDetailsScreen(
                                     docType = docType,
                                     title = docTitle,
                                     expiryDate = if (docExpiryDate > 0) docExpiryDate else null,
-                                    documentPath = docDocumentPath ?: "content://media/external_mock_path.pdf",
+                                    documentPath = docDocumentPath?.takeIf { DocumentFileUtils.isRealDocumentPath(it) },
                                     isEncrypted = true
                                 )
                                 if (editingDocument != null) {
@@ -1060,6 +1357,7 @@ fun VehicleDetailsScreen(
                                     editInsuranceExpiry = activeVehicle.insuranceExpiry
                                     editPollutionExpiry = activeVehicle.pollutionExpiry
                                     editImage = activeVehicle.vehicleImage
+                                    editVehicleScanState = RecordScanUiState.Idle
                                     showEditDialog = true
                                 }
                             ) {
@@ -1168,6 +1466,8 @@ fun VehicleDetailsScreen(
                                         serviceCost = service.cost.toString()
                                         serviceNotes = service.notes
                                         nextServiceDate = service.nextServiceDate
+                                        serviceBillPhoto = service.billPhoto
+                                        serviceScanState = RecordScanUiState.Idle
                                         showAddServiceDialog = true
                                     },
                                     onDelete = { serviceLogToDelete = service }
@@ -1226,12 +1526,14 @@ fun VehicleDetailsScreen(
                             items(documents) { doc ->
                                 DocumentItem(
                                     doc = doc,
+                                    onView = { previewingDocument = doc },
                                     onEdit = {
                                         editingDocument = doc
                                         docType = doc.docType
                                         docTitle = doc.title
                                         docExpiryDate = doc.expiryDate ?: 0L
-                                        docDocumentPath = doc.documentPath
+                                        docDocumentPath = if (DocumentFileUtils.isRealDocumentPath(doc.documentPath)) doc.documentPath else null
+                                        docScanState = RecordScanUiState.Idle
                                         showAddDocumentDialog = true
                                     },
                                     onDelete = { documentToDelete = doc },
@@ -1244,6 +1546,25 @@ fun VehicleDetailsScreen(
             }
         }
     }
+
+        if (previewingDocument != null) {
+            val doc = previewingDocument!!
+            DocumentViewerDialog(
+                document = doc,
+                vehicleName = activeVehicle.vehicleName,
+                onDismiss = { previewingDocument = null },
+                onEditAttach = {
+                    editingDocument = doc
+                    docType = doc.docType
+                    docTitle = doc.title
+                    docExpiryDate = doc.expiryDate ?: 0L
+                    docDocumentPath = if (DocumentFileUtils.isRealDocumentPath(doc.documentPath)) doc.documentPath else null
+                    docScanState = RecordScanUiState.Idle
+                    showAddDocumentDialog = true
+                },
+                onRenew = { renewingDocument = doc }
+            )
+        }
 
         if (renewingDocument != null) {
             RenewDocumentDialog(
@@ -1327,6 +1648,35 @@ fun VehicleDetailsScreen(
                                     Text("Change Photo", fontSize = 12.sp)
                                 }
                             }
+                        }
+
+                        item {
+                            ScanImageActionCard(
+                                title = when (langCode) {
+                                    "te" -> "RC / PUC / నంబర్ ప్లేట్ స్కాన్"
+                                    "hi" -> "RC / PUC / नंबर प्लेट स्कैन"
+                                    else -> "Scan RC / PUC / Number Plate"
+                                },
+                                subtitle = when (langCode) {
+                                    "te" -> "నంబర్, బ్రాండ్, మోడల్, PUC & ఇన్సూరెన్స్ గడువు అప్‌డేట్ చేయండి"
+                                    "hi" -> "नंबर, ब्रांड, मॉडल, PUC और बीमा समाप्ति तारीख अपडेट करें"
+                                    else -> "Auto-fill registration, brand, model, insurance & PUC dates"
+                                },
+                                scanState = editVehicleScanState,
+                                accentColor = MaterialTheme.colorScheme.primary,
+                                onImageUriReady = { handleEditVehicleScan(it) },
+                                onClearStatus = { editVehicleScanState = RecordScanUiState.Idle },
+                                extraSuccessActionLabel = when (langCode) {
+                                    "te" -> "వాహన ఫోటోగా సెట్ చేయండి"
+                                    "hi" -> "वाहन फ़ोटो के रूप में सेट करें"
+                                    else -> "Set as Vehicle Photo"
+                                },
+                                onExtraSuccessAction = { scannedUri ->
+                                    val localPath = copyUriToInternalStorage(context, scannedUri, "vehicle_img")
+                                    editImage = localPath ?: scannedUri.toString()
+                                    Toast.makeText(context, "Vehicle photo updated", Toast.LENGTH_SHORT).show()
+                                }
+                            )
                         }
 
                         item {
@@ -1773,22 +2123,26 @@ fun ExpenseItem(expense: Expense, onEdit: () -> Unit, onDelete: () -> Unit) {
 @Composable
 fun DocumentItem(
     doc: Document,
+    onView: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onRenew: (() -> Unit)? = null
 ) {
-    val context = LocalContext.current
     val langCode = com.manavahana.ui.LocalAppLanguage.current
     val sdf = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
     val now = System.currentTimeMillis()
     val isExpired = doc.expiryDate != null && doc.expiryDate > 0 && doc.expiryDate < now
     val daysLeft = if (doc.expiryDate != null && doc.expiryDate > 0) ((doc.expiryDate - now) / (24 * 60 * 60 * 1000L)).toInt() else null
     val isExpiringSoon = daysLeft != null && daysLeft in 0..30
+    val hasAttachedFile = DocumentFileUtils.isRealDocumentPath(doc.documentPath)
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onView() }
+            .testTag("vehicle_doc_card_${doc.id}"),
         colors = CardDefaults.cardColors(
             containerColor = if (isExpired) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
             else if (isExpiringSoon) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
@@ -1837,23 +2191,16 @@ fun DocumentItem(
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (!doc.documentPath.isNullOrBlank()) {
-                        IconButton(
-                            onClick = {
-                                try {
-                                    val parsedUri = android.net.Uri.parse(doc.documentPath)
-                                    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-                                        setDataAndType(parsedUri, context.contentResolver.getType(parsedUri) ?: "*/*")
-                                        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    context.startActivity(intent)
-                                } catch (e: Exception) {
-                                    android.widget.Toast.makeText(context, "Opening safe local file sandbox view...", android.widget.Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        ) {
-                            Icon(Icons.Default.Visibility, contentDescription = "View Doc Status", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                        }
+                    IconButton(
+                        onClick = onView,
+                        modifier = Modifier.testTag("btn_vehicle_view_icon_${doc.id}")
+                    ) {
+                        Icon(
+                            Icons.Default.Visibility,
+                            contentDescription = "View Doc",
+                            modifier = Modifier.size(18.dp),
+                            tint = if (hasAttachedFile) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                     IconButton(onClick = onEdit) {
                         Icon(Icons.Default.Edit, contentDescription = "Edit Doc File", Modifier.size(18.dp))
@@ -1864,20 +2211,55 @@ fun DocumentItem(
                 }
             }
 
-            if (onRenew != null) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalButton(
+                    onClick = onView,
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_vehicle_view_doc_${doc.id}")
                 ) {
-                    FilledTonalButton(
+                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = when (langCode) {
+                            "te" -> "పత్రం చూడండి"
+                            "hi" -> "दस्तावेज़ देखें"
+                            else -> "View Doc"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (onRenew != null) {
+                    Button(
                         onClick = onRenew,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                        modifier = Modifier.height(30.dp)
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_vehicle_renew_doc_${doc.id}")
                     ) {
-                        Icon(Icons.Default.Autorenew, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (langCode == "te") "పునరుద్ధరణ / పత్రం మార్పు" else "Renew / Replace Paper", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Icon(Icons.Default.Autorenew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = when (langCode) {
+                                "te" -> "పునరుద్ధరణ"
+                                "hi" -> "नवीनीकरण"
+                                else -> "Renew"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }

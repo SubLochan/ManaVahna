@@ -32,7 +32,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.manavahana.data.model.Document
+import com.manavahana.ocr.ImageTextExtractor
+import com.manavahana.ocr.RecordImageParsers
 import com.manavahana.ui.LocalAppLanguage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -84,16 +88,62 @@ fun RenewDocumentDialog(
     // New replaced document path
     var newDocumentPath by remember { mutableStateOf<String?>(null) }
     var newDocumentName by remember { mutableStateOf<String?>(null) }
+    val coroutineScope = rememberCoroutineScope()
+    var renewScanState by remember { mutableStateOf<RecordScanUiState>(RecordScanUiState.Idle) }
+
+    fun handleRenewDocumentScan(uri: Uri, defaultFileName: String) {
+        val localPath = copyUriToInternalStorage(context, uri, "renewed_doc")
+        newDocumentPath = localPath ?: uri.toString()
+        val queriedName = try {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx != -1 && cursor.moveToFirst()) cursor.getString(idx) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+        newDocumentName = queriedName ?: defaultFileName
+
+        coroutineScope.launch {
+            renewScanState = RecordScanUiState.Scanning
+            try {
+                val ocr = ImageTextExtractor.extractTextFromDocumentUri(context, uri)
+                val parsed = RecordImageParsers.parseDocumentInfo(ocr.orderedLines, hintDocType = document.docType)
+                parsed.expiryDateMillis?.let { newExpiryDate = it }
+                parsed.certificateNumber?.let { if (policyNumber.isBlank()) policyNumber = it }
+                parsed.feeAmount?.let { if (renewalCost.isBlank()) renewalCost = FuelEntryCalculations.formatDecimal(it) }
+
+                if (parsed.expiryDateMillis != null) {
+                    val msg = when (langCode) {
+                        "te" -> "కొత్త గడువు తేదీ స్కాన్ నుండి పూరించబడింది"
+                        "hi" -> "नई समाप्ति तिथि दस्तावेज़ से भरी गई"
+                        else -> "New expiry date detected from document"
+                    }
+                    renewScanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                } else if (parsed.detectedFieldCount() > 0) {
+                    val msg = when (langCode) {
+                        "te" -> "పత్రం జతచేయబడింది — దయచేసి గడువు తేదీని సరిచూసుకోండి"
+                        "hi" -> "दस्तावेज़ संलग्न — कृपया समाप्ति तिथि जांचें"
+                        else -> "Document attached — please verify expiry date"
+                    }
+                    renewScanState = RecordScanUiState.Success(summary = msg, scannedUri = uri)
+                } else {
+                    renewScanState = RecordScanUiState.NoTextFound
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                renewScanState = RecordScanUiState.Error(e.localizedMessage ?: "Failed to read document.")
+            }
+        }
+    }
 
     // Image Picker (0-permission photo picker)
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
-            val localPath = copyUriToInternalStorage(context, uri, "renewed_doc_img")
-            newDocumentPath = localPath ?: uri.toString()
-            newDocumentName = "Renewed_Photo_${System.currentTimeMillis() % 10000}.jpg"
-            Toast.makeText(context, if (langCode == "te") "కొత్త ఫోటో ఎంపికైంది" else "New document photo selected", Toast.LENGTH_SHORT).show()
+            handleRenewDocumentScan(uri, "Renewed_Photo_${System.currentTimeMillis() % 10000}.jpg")
         }
     }
 
@@ -102,18 +152,7 @@ fun RenewDocumentDialog(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
-            val localPath = copyUriToInternalStorage(context, uri, "renewed_doc_file")
-            newDocumentPath = localPath ?: uri.toString()
-            val fileName = try {
-                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                    if (idx != -1 && cursor.moveToFirst()) cursor.getString(idx) else null
-                }
-            } catch (e: Exception) {
-                null
-            }
-            newDocumentName = fileName ?: "Renewed_Document.pdf"
-            Toast.makeText(context, if (langCode == "te") "కొత్త డాక్యుమెంట్ ఎంపికైంది" else "New document attached", Toast.LENGTH_SHORT).show()
+            handleRenewDocumentScan(uri, "Renewed_Document.pdf")
         }
     }
 
@@ -255,6 +294,7 @@ fun RenewDocumentDialog(
                                         onClick = {
                                             newDocumentPath = null
                                             newDocumentName = null
+                                            renewScanState = RecordScanUiState.Idle
                                         },
                                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                     ) {
@@ -263,15 +303,29 @@ fun RenewDocumentDialog(
                                 }
                             }
 
+                            ScanImageActionCard(
+                                title = when (langCode) {
+                                    "te" -> "కొత్త పత్రాన్ని స్కాన్ చేయండి"
+                                    "hi" -> "नया दस्तावेज़ स्कैन करें"
+                                    else -> "Scan New Paper (Camera / Gallery)"
+                                },
+                                subtitle = when (langCode) {
+                                    "te" -> "కొత్త గడువు తేదీ & నంబర్ ఆటోమేటిక్‌గా పూరించండి"
+                                    "hi" -> "नई समाप्ति तिथि और नंबर ऑटो-भरें"
+                                    else -> "Auto-fill renewed expiry date from photo"
+                                },
+                                scanState = renewScanState,
+                                accentColor = MaterialTheme.colorScheme.primary,
+                                onImageUriReady = { handleRenewDocumentScan(it, "Renewed_Scan_${System.currentTimeMillis() % 10000}.jpg") },
+                                onClearStatus = { renewScanState = RecordScanUiState.Idle }
+                            )
+
                             // Show live preview of newly picked paper or current paper
-                            val activeDisplayPath = newDocumentPath ?: document.documentPath
+                            val activeDisplayPath = newDocumentPath ?: document.documentPath?.takeIf { DocumentFileUtils.isRealDocumentPath(it) }
                             val isShowingNew = newDocumentPath != null
 
-                            if (!activeDisplayPath.isNullOrBlank()) {
-                                val isImg = activeDisplayPath.endsWith(".png", ignoreCase = true) ||
-                                        activeDisplayPath.endsWith(".jpg", ignoreCase = true) ||
-                                        activeDisplayPath.endsWith(".jpeg", ignoreCase = true) ||
-                                        activeDisplayPath.endsWith(".webp", ignoreCase = true)
+                            if (DocumentFileUtils.isRealDocumentPath(activeDisplayPath)) {
+                                val isImg = DocumentFileUtils.detectMimeType(context, activeDisplayPath).startsWith("image/")
 
                                 Row(
                                     modifier = Modifier
@@ -331,7 +385,7 @@ fun RenewDocumentDialog(
                                             color = if (isShowingNew) Color(0xFF047857) else MaterialTheme.colorScheme.onSurface
                                         )
                                         Text(
-                                            text = newDocumentName ?: (activeDisplayPath.substringAfterLast("/").take(25) + "..."),
+                                            text = newDocumentName ?: (activeDisplayPath?.substringAfterLast("/")?.take(25)?.plus("...") ?: ""),
                                             fontSize = 11.sp,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )

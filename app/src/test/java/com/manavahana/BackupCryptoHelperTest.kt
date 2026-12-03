@@ -72,4 +72,33 @@ class BackupCryptoHelperTest {
         val verified = BackupCryptoHelper.decryptBackup(encrypted, password)
         assertTrue(verified is BackupCryptoHelper.DecryptResult.Success)
     }
+
+    @Test
+    fun `mock_data json decrypts with expected password and contains all mock collections`() {
+        val mockFile = listOf(
+            java.io.File("mock_data.json"),
+            java.io.File("../mock_data.json")
+        ).firstOrNull { it.exists() }
+
+        assertTrue("mock_data.json should exist in repository root", mockFile != null && mockFile.exists())
+        val content = mockFile!!.readText(Charsets.UTF_8)
+
+        assertTrue(BackupCryptoHelper.isPasswordEncryptedBackup(content))
+
+        val wrongResult = BackupCryptoHelper.decryptBackup(content, "WrongPassword")
+        assertTrue(wrongResult is BackupCryptoHelper.DecryptResult.InvalidPassword)
+
+        val decryptResult = BackupCryptoHelper.decryptBackup(content, "ManaVahana@2026")
+        assertTrue(decryptResult is BackupCryptoHelper.DecryptResult.Success)
+        val plainJson = (decryptResult as BackupCryptoHelper.DecryptResult.Success).plainJson
+
+        val root = org.json.JSONObject(plainJson)
+        assertEquals("ManaVahana", root.getString("appName"))
+        assertEquals(4, root.getJSONArray("vehicles").length())
+        assertEquals(6, root.getJSONArray("serviceLogs").length())
+        assertEquals(13, root.getJSONArray("fuelLogs").length())
+        assertEquals(15, root.getJSONArray("expenses").length())
+        assertEquals(10, root.getJSONArray("documents").length())
+        assertEquals(8, root.getJSONArray("reminders").length())
+    }
 }

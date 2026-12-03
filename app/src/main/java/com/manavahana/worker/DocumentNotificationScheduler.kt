@@ -127,4 +127,19 @@ object DocumentNotificationScheduler {
             // Ignore in unit test environments
         }
     }
+
+    fun refreshNotifications(context: Context?) {
+        if (context == null) return
+        try {
+            val appContext = context.applicationContext ?: context
+            val request = OneTimeWorkRequestBuilder<ReminderWorker>().build()
+            WorkManager.getInstance(appContext).enqueueUniqueWork(
+                "manavahana_refresh_reminders",
+                ExistingWorkPolicy.REPLACE,
+                request
+            )
+        } catch (_: Exception) {
+            // WorkManager may not be initialized in unit test environments
+        }
+    }
 }
